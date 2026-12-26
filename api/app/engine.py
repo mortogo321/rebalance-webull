@@ -12,6 +12,7 @@ from app.bots import Bot, find_active_bot
 from app.brokers.base import Broker, BrokerError, OrderState, RefusedError
 from app.database import Connection
 from app.planner import Order, Plan, make_plan
+from app.transactions import log_transactions
 
 # An order that the broker still does not know after this time never arrived
 ARRIVAL_TIME = timedelta(minutes=1)
@@ -172,11 +173,14 @@ class Check:
         return orders
 
     async def save_state(self, order_id: UUID, state: OrderState) -> None:
-        await self.connection.execute(t"""
-            UPDATE orders SET status = {state.status}, filled_quantity = {state.filled_quantity},
-                price = {state.price}, error = {state.error}
-            WHERE id = {order_id}
-        """)
+        async with self.connection.transaction():
+            await self.connection.execute(t"""
+                UPDATE orders SET status = {state.status}, price = {state.price},
+                    filled_quantity = {state.filled_quantity}, error = {state.error}
+                WHERE id = {order_id}
+            """)
+            if state.status != "open":
+                await log_transactions(self.connection, [order_id])
 
     async def finish_run(self, run_id: UUID, skipped: Mapping[str, str], *, failed: bool) -> None:
         status = "failed" if failed else "succeeded"

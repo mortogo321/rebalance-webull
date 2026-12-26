@@ -14,6 +14,7 @@ from app.brokers.webull import WebullBroker, WebullKeys
 from app.database import Connection
 from app.keys import decrypt, encrypt
 from app.planner import to_cents
+from app.transactions import log_transactions
 
 
 class Position(BaseModel):
@@ -80,11 +81,13 @@ async def leave_account(connection: Connection, user_id: UUID) -> None:
     The bots do not go on by themselves, because the next account has other stocks.
     """
     reason = "The user changed the account before this order was done"
-    await connection.execute(t"""
+    cursor = await connection.execute(t"""
         UPDATE orders SET status = 'failed', error = {reason}
         FROM runs JOIN bots ON bots.id = runs.bot_id
         WHERE runs.id = orders.run_id AND bots.user_id = {user_id} AND orders.status = 'open'
+        RETURNING orders.id
     """)
+    await log_transactions(connection, [row["id"] for row in await cursor.fetchall()])
     await connection.execute(t"""
         UPDATE runs SET status = 'failed', finished_at = now()
         FROM bots WHERE bots.id = runs.bot_id AND bots.user_id = {user_id}

@@ -1,3 +1,4 @@
+from collections import defaultdict
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -5,14 +6,17 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg.errors import InsufficientPrivilege
 
 from app import engine
+from app.accounts import connect_webull, disconnect_webull
 from app.bots import BotInput, find_active_bot, pause_bot, save_bot, start_bot
 from app.brokers.base import Broker, BrokerError, OrderState, RefusedError
-from app.brokers.paper import PaperBroker
+from app.brokers.paper import START_CASH, PaperBroker
 from app.database import AccountBusyError, Connection, lock_account
 from app.engine import MARKET_CLOSED, Check, check_account
 from app.planner import Account, Order
+from tests.fake_webull import KEYS
 
 pytestmark = pytest.mark.anyio
 
@@ -119,6 +123,13 @@ async def read_runs(connection: Connection, bot_id: UUID) -> list[dict[str, Any]
             FROM orders WHERE run_id = runs.id ORDER BY created_at, symbol
         ) AS orders
         FROM runs WHERE bot_id = {bot_id} ORDER BY started_at
+    """)
+    return await cursor.fetchall()
+
+
+async def read_log(connection: Connection, user_id: UUID) -> list[dict[str, Any]]:
+    cursor = await connection.execute(t"""
+        SELECT * FROM transactions WHERE user_id = {user_id} ORDER BY finished_at, symbol
     """)
     return await cursor.fetchall()
 
@@ -372,6 +383,97 @@ async def test_trades_with_paper_money(connection: Connection, user_id: UUID) ->
     for run in runs:
         assert run["status"] == "succeeded"
         assert run["reason"] == f"The drift was {run['drift_bps'] / 100:.2f} %"
+
+    # The log explains every cent and every share in the account
+    cash = START_CASH
+    positions: dict[str, Decimal] = defaultdict(Decimal)
+    for row in await read_log(connection, user_id):
+        sign = 1 if row["side"] == "buy" else -1
+        cash -= sign * row["amount"]
+        positions[row["symbol"]] += sign * row["filled_quantity"]
+    assert (cash, positions) == (account.cash, account.positions)
+
+
+async def test_logs_orders_when_they_are_done(
+    connection: Connection,
+    user_id: UUID,
+    broker: FakeBroker,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    broker.cash = Decimal(0)
+    broker.positions = {"TSLA": Decimal(200)}
+    broker.problems = {"AAPL": RefusedError("This stock is not for sale")}
+    await add_bot(connection, user_id)
+    await check_account(connection, user_id, NOW)
+    assert await read_log(connection, user_id) == []
+
+    for _ in range(3):
+        broker.fill()
+        await check_account(connection, user_id, NOW + MINUTE)
+    log = await read_log(connection, user_id)
+    names = ("side", "symbol", "quantity", "filled_quantity", "price", "amount", "status", "error")
+    assert [tuple(row[name] for name in names) for row in log] == [
+        ("sell", "TSLA", 200, 200, 50, 10_000, "filled", None),
+        ("buy", "AAPL", 50, 0, None, None, "failed", "This stock is not for sale"),
+        ("buy", "MSFT", 25, 25, 200, 5_000, "filled", None),
+    ]
+    for row in log:
+        assert (row["bot_name"], row["key_hint"]) == ("My bot", None)
+        assert row["reason"] == "The bot was due"
+    assert caplog.messages == [
+        f"Order {log[0]['id']} of the user {user_id} filled: sell TSLA,"
+        " 200 of 200 shares, amount 10000.00, error None",
+        f"Order {log[1]['id']} of the user {user_id} failed: buy AAPL,"
+        " 0 of 50 shares, amount None, error This stock is not for sale",
+        f"Order {log[2]['id']} of the user {user_id} filled: buy MSFT,"
+        " 25 of 25 shares, amount 5000.00, error None",
+    ]
+
+
+async def test_logs_the_orders_of_an_account_that_the_user_leaves(
+    connection: Connection, user_id: UUID, broker: FakeBroker
+) -> None:
+    await connect_webull(connection, user_id, KEYS, "my-account")
+    await add_bot(connection, user_id)
+    await check_account(connection, user_id, NOW)
+    await disconnect_webull(connection, user_id)
+    log = await read_log(connection, user_id)
+    assert [(row["symbol"], row["status"]) for row in log] == [
+        ("AAPL", "failed"),
+        ("MSFT", "failed"),
+    ]
+    for row in log:
+        assert row["key_hint"] == "-key"
+        assert row["error"] == "The user changed the account before this order was done"
+
+
+async def test_finishes_no_order_without_the_log(
+    connection: Connection, user_id: UUID, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail(*_: object) -> None:
+        raise RuntimeError("The database is full")
+
+    bot_id = await add_bot(connection, user_id)
+    await check_account(connection, user_id, NOW)
+    broker.fill()
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "log_transactions", fail)
+        with pytest.raises(RuntimeError):
+            await check_account(connection, user_id, NOW + MINUTE)
+    [run] = await read_runs(connection, bot_id)
+    assert run["orders"] == ["buy 50 AAPL open", "buy 25 MSFT open"]
+
+    await check_account(connection, user_id, NOW + 2 * MINUTE)
+    [run] = await read_runs(connection, bot_id)
+    assert run["orders"] == ["buy 50 AAPL filled", "buy 25 MSFT filled"]
+    assert len(await read_log(connection, user_id)) == 2
+
+
+async def test_nobody_can_change_the_log(connection: Connection) -> None:
+    for query in ("UPDATE transactions SET price = 1", "DELETE FROM transactions"):
+        with pytest.raises(InsufficientPrivilege):
+            await connection.execute(query)
 
 
 async def test_starts_a_run_by_hand(connection: Connection, user_id: UUID) -> None:

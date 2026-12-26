@@ -2,7 +2,13 @@
 
 import { useSyncExternalStore } from "react";
 
-const FORMAT = { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } as const;
+const FORMAT = {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+} as const;
 
 /** Only the browser knows the time zone of the user, so the server writes UTC first. */
 export function Time({ value }: { value: string }) {
