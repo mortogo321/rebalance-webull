@@ -10,16 +10,11 @@ KEYS = WebullKeys(app_key="my-app-key", app_secret=SecretStr("my-app-secret"))
 
 
 class FakeWebull:
-    """Answers like https://developer.webull.co.th/apis/docs says"""
+    """Answers like the test system of Webull."""
 
     def __init__(self) -> None:
         self.requests: list[httpx2.Request] = []
         self.answers: dict[str, Any] = {
-            "/auth/tokens/create": {
-                "token": "my-token",
-                "expires_at": 1755486723000,
-                "status": "NORMAL",
-            },
             "/trading/accounts/list": [
                 {"account_id": "1090369621183459328", "account_type": "CASH"},
                 {"account_id": "another-account", "account_type": "CASH"},
@@ -35,8 +30,6 @@ class FakeWebull:
         assert headers.items() <= dict(request.headers).items()
         assert request.headers["x-version"] == "v3"
         assert "my-app-secret" not in f"{request.url} {request.headers.raw} {request.content!r}"
-        if path != "/auth/tokens/create":
-            assert request.headers["x-access-token"] == "my-token"
         answer = self.answers[path]
         if callable(answer):
             answer = answer(request)

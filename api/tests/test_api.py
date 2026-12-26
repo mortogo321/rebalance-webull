@@ -286,9 +286,9 @@ async def test_uses_a_webull_account(
 
 
 async def test_saves_only_keys_that_work(client: httpx2.AsyncClient, fake: FakeWebull) -> None:
-    fake.answers["/auth/tokens/create"] = error(401, "Invalid app key")
+    fake.answers["/trading/accounts/list"] = error(401, "Header x-signature is invalid.")
     response = await client.put("/connection", json=KEYS)
-    await expect(response, 502, "Webull does not accept the request: Invalid app key")
+    await expect(response, 502, "Webull does not accept the keys: Header x-signature is invalid.")
     assert (await client.get("/connection")).json() is None
 
 

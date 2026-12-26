@@ -72,7 +72,7 @@ async def connection(user_id: UUID) -> AsyncIterator[Connection]:
 @pytest.fixture
 async def fake(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FakeWebull]:
     fake = FakeWebull()
-    monkeypatch.setattr(webull, "_tokens", {})
+    monkeypatch.setattr(webull, "RETRY_WAITS", (0, 0, 0))
     url = webull.client.base_url
     async with httpx2.AsyncClient(base_url=url, transport=httpx2.MockTransport(fake)) as client:
         monkeypatch.setattr(webull, "client", client)
