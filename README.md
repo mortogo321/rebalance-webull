@@ -114,12 +114,16 @@ The API also writes a line about each of these orders to its output: `docker com
 This pauses all bots, because the new account has other stocks. Disconnecting deletes the keys, and
 goes back to paper money.
 
-- **It has not run against Webull yet.** The code follows the documentation and the official SDK,
-  and the tests use a copy that answers like the documentation says.
+- **It has not sent an order to Webull yet.** On 26 December 2026, it read the accounts, the prices
+  and old orders of the three public test accounts, and Webull calculated the cost of an order like
+  the bot sends it. The rest is only tested with a copy that answers like Webull.
 - **Only US stocks and ETFs.** The bot sends market orders from Monday to Friday, 9:30 to 16:00 in
   New York, and waits at all other times.
 - **It does not know holidays.** Webull refuses the orders then, so the run fails. The bot tries it
   again at the next interval, or after 15 minutes if the drift is too high.
+- **It does not know the fees.** In the test system, they are about 1 % of an order. The normal cash
+  buffer of 2 % is enough for them, but without one, Webull can refuse the last order of a run. The
+  transaction log does not show them.
 
 ## API
 
@@ -177,7 +181,8 @@ repository.
 ## Good to know
 
 - **There is no real money in here.** The address of the test system is in
-  [webull.py](api/app/brokers/webull.py), and no setting changes it.
+  [webull.py](api/app/brokers/webull.py), and no setting changes it. A real account also needs an
+  access token, which this app never asks for.
 - **The prices for paper money are made up.** They are the same for everybody and move all the time,
   but they have nothing to do with the real ones. There are no fees, and the market is always open.
 - **It is not ready for the internet.** Everybody who can open the page can sign up, nobody can get

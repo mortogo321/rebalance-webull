@@ -1,14 +1,18 @@
 """Trades in a test account at Webull Thailand.
 
 This follows https://developer.webull.co.th/apis/docs and the official SDK for Python.
+
+There is no access token, because the test system does not check it. The SDK does not use one there
+either. After a few tokens that nobody confirmed in the app of Webull, it refuses to create more.
 """
 
+import asyncio
 import hmac
 import logging
 import secrets
 from base64 import b64encode
 from collections.abc import Collection, Mapping
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, time
 from decimal import Decimal
 from hashlib import sha256
 from itertools import batched
@@ -18,7 +22,15 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import httpx2
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+)
 
 from app.brokers.base import BrokerError, OrderState, RefusedError
 from app.planner import Account, Order
@@ -29,7 +41,12 @@ logger = logging.getLogger(__name__)
 client = httpx2.AsyncClient(base_url="https://th-api.uat.webullbroker.com", timeout=5)
 
 NEW_YORK = ZoneInfo("America/New_York")
-TOKEN_LIFE = timedelta(hours=1)
+
+# In seconds, after too many requests. The test system allows less than the documentation says.
+RETRY_WAITS = (1, 2, 4)
+
+# Webull writes "BRK B" for BRK.B
+Symbol = Annotated[str, AfterValidator(lambda symbol: symbol.replace(" ", "."))]
 
 
 class WebullKeys(BaseModel):
@@ -39,11 +56,6 @@ class WebullKeys(BaseModel):
     app_key: Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+$", max_length=200)]
     # This one only signs the requests, and never leaves the API
     app_secret: Annotated[SecretStr, Field(min_length=1, max_length=200)]
-
-
-class Token(BaseModel):
-    token: str
-    status: Literal["PENDING", "NORMAL", "INVALID", "EXPIRED"]
 
 
 class AccountInfo(BaseModel):
@@ -61,14 +73,14 @@ class Balance(BaseModel):
 
 
 class Position(BaseModel):
-    symbol: str
+    symbol: Symbol
     instrument_type: str
     currency: str
     quantity: Decimal
 
 
 class Snapshot(BaseModel):
-    symbol: str
+    symbol: Symbol
     price: Decimal | None = None
 
 
@@ -85,10 +97,6 @@ class OrderAnswer(BaseModel):
 
 class ErrorAnswer(BaseModel):
     message: str
-
-
-# The tokens, and until when to use them. Only in memory, because a token is a secret too.
-_tokens: dict[WebullKeys, tuple[str, datetime]] = {}
 
 
 def sign(request: httpx2.Request, keys: WebullKeys, now: datetime, nonce: str) -> dict[str, str]:
@@ -123,13 +131,18 @@ async def _send[T](
     body: Any = None,
     headers: Mapping[str, str] | None = None,
 ) -> T:
-    request = client.build_request(method, path, params=params, json=body, headers=headers)
-    request.headers["x-version"] = "v3"
-    request.headers.update(sign(request, keys, datetime.now(UTC), secrets.token_hex(16)))
-    try:
-        response = await client.send(request)
-    except httpx2.RequestError:
-        raise BrokerError("Webull does not answer") from None
+    for wait in (*RETRY_WAITS, None):
+        request = client.build_request(method, path, params=params, json=body, headers=headers)
+        request.headers["x-version"] = "v3"
+        request.headers.update(sign(request, keys, datetime.now(UTC), secrets.token_hex(16)))
+        try:
+            response = await client.send(request)
+        except httpx2.RequestError:
+            raise BrokerError("Webull does not answer") from None
+        if response.status_code != 429 or wait is None:
+            break
+        # Webull did not look at the request, so even an order can be sent again
+        await asyncio.sleep(wait)
 
     if not response.is_success:
         try:
@@ -138,34 +151,21 @@ async def _send[T](
             message = f"status {response.status_code}"
         if response.status_code == 417:
             raise RefusedError(f"Webull says: {message}")
-        if response.status_code in (401, 403):
-            # Maybe only the token is too old, so the next request gets a new one
-            _tokens.pop(keys, None)
-        raise BrokerError(f"Webull does not accept the request: {message}")
+        # With a wrong secret, the message is only about a header
+        what = "keys" if response.status_code == 401 else "request"
+        raise BrokerError(f"Webull does not accept the {what}: {message}")
 
     try:
         return TypeAdapter(answer).validate_json(response.content)
     except ValidationError as error:
-        # Without the values, because they can contain a token
+        # Without the values, because they belong to the user
         problems = error.errors(include_url=False, include_input=False, include_context=False)
         logger.warning("Webull sent an unknown answer to %s: %s", path, problems)
         raise BrokerError("Webull sent an answer that this app does not understand") from None
 
 
-async def _get_token(keys: WebullKeys) -> str:
-    token, end = _tokens.get(keys, (None, None))
-    if token and end and datetime.now(UTC) < end:
-        return token
-    answer = await _send(Token, keys, "POST", "/auth/tokens/create")
-    if answer.status != "NORMAL":
-        raise BrokerError(f"Webull did not accept the keys: the token is {answer.status}")
-    _tokens[keys] = (answer.token, datetime.now(UTC) + TOKEN_LIFE)
-    return answer.token
-
-
 async def _get[T](answer: type[T], keys: WebullKeys, path: str, **params: str) -> T:
-    headers = {"x-access-token": await _get_token(keys)}
-    return await _send(answer, keys, "GET", path, params=params, headers=headers)
+    return await _send(answer, keys, "GET", path, params=params)
 
 
 async def find_account_id(keys: WebullKeys) -> str:
@@ -207,17 +207,16 @@ class WebullBroker:
 
     async def get_prices(self, symbols: Collection[str]) -> dict[str, Decimal]:
         prices: dict[str, Decimal] = {}
-        # Webull wants to know what the symbols are, but nothing in an account says that
-        for category in ("US_STOCK", "US_ETF"):
-            for batch in batched(sorted(set(symbols) - prices.keys()), 100, strict=False):
-                snapshots = await _get(
-                    list[Snapshot],
-                    self.keys,
-                    "/market-data/stocks/snapshots/list",
-                    symbols=",".join(batch),
-                    category=category,
-                )
-                prices |= {item.symbol: item.price for item in snapshots if item.price}
+        for batch in batched(sorted(set(symbols)), 100, strict=False):
+            snapshots = await _get(
+                list[Snapshot],
+                self.keys,
+                "/market-data/stocks/snapshots/list",
+                symbols=",".join(batch).replace(".", " "),
+                # This has the funds too
+                category="US_STOCK",
+            )
+            prices |= {item.symbol: item.price for item in snapshots if item.price}
         if missing := sorted(set(symbols) - prices.keys()):
             raise BrokerError(f"Webull has no price for {', '.join(missing)}")
         return prices
@@ -230,7 +229,7 @@ class WebullBroker:
                     # At most 32 characters
                     "client_order_id": order_id.hex,
                     "combo_type": "NORMAL",
-                    "symbol": order.symbol,
+                    "symbol": order.symbol.replace(".", " "),
                     "instrument_type": "EQUITY",
                     "market": "US",
                     "order_type": "MARKET",
@@ -243,22 +242,17 @@ class WebullBroker:
             ],
         }
         # The SDK sends the category too
-        headers = {"x-access-token": await _get_token(self.keys), "category": "US_EQUITY"}
+        headers = {"category": "US_EQUITY"}
         await _send(object, self.keys, "POST", "/trading/orders/place", body=body, headers=headers)
 
     async def find_order(self, order_id: UUID) -> OrderState | None:
-        try:
-            answer = await _get(
-                OrderAnswer,
-                self.keys,
-                "/trading/orders/get",
-                account_id=self.account_id,
-                client_order_id=order_id.hex,
-            )
-        except RefusedError as error:
-            # The documentation does not say how this looks for an unknown order
-            logger.warning("No answer about the order %s. %s", order_id, error)
-            return None
+        answer = await _get(
+            OrderAnswer,
+            self.keys,
+            "/trading/orders/get",
+            account_id=self.account_id,
+            client_order_id=order_id.hex,
+        )
         if not answer.orders:
             return None
         order = answer.orders[0]

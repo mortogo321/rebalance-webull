@@ -51,27 +51,19 @@ async def test_finds_the_account_of_the_keys(fake: FakeWebull) -> None:
         await find_account_id(KEYS)
 
 
-async def test_uses_a_token_again_until_webull_refuses_it(fake: FakeWebull) -> None:
-    def count_tokens() -> int:
-        return sum(request.url.path == "/auth/tokens/create" for request in fake.requests)
+async def test_waits_after_too_many_requests(fake: FakeWebull, broker: WebullBroker) -> None:
+    refused = error(429, "Too many requests")
+    answers = [refused, refused, refused, httpx2.Response(200, json={})]
+    fake.answers["/trading/orders/place"] = lambda request: answers.pop(0)
+    await broker.send_order(ORDER_ID, Order("AAPL", "buy", Decimal(1)))
+    # It is the same order, but Webull wants a new signature each time
+    assert len({request.content for request in fake.requests}) == 1
+    assert len({request.headers["x-signature-nonce"] for request in fake.requests}) == 4
 
-    await find_account_id(KEYS)
-    await find_account_id(KEYS)
-    assert count_tokens() == 1
-
-    accounts = fake.answers["/trading/accounts/list"]
-    fake.answers["/trading/accounts/list"] = error(401, "Insufficient permission")
-    with pytest.raises(BrokerError, match="Insufficient permission"):
-        await find_account_id(KEYS)
-    fake.answers["/trading/accounts/list"] = accounts
-    await find_account_id(KEYS)
-    assert count_tokens() == 2
-
-
-async def test_needs_a_token_that_is_ready(fake: FakeWebull) -> None:
-    fake.answers["/auth/tokens/create"]["status"] = "PENDING"
-    with pytest.raises(BrokerError, match="PENDING"):
-        await find_account_id(KEYS)
+    answers = [refused] * 4
+    with pytest.raises(BrokerError, match="Too many requests"):
+        await broker.send_order(ORDER_ID, Order("AAPL", "buy", Decimal(1)))
+    assert not answers
 
 
 async def test_reads_only_the_dollars_and_the_us_stocks(
@@ -86,6 +78,7 @@ async def test_reads_only_the_dollars_and_the_us_stocks(
     }
     fake.answers["/trading/assets/positions/list"] = [
         {"symbol": "AAPL", "instrument_type": "EQUITY", "currency": "USD", "quantity": "1.5"},
+        {"symbol": "BRK B", "instrument_type": "EQUITY", "currency": "USD", "quantity": "4.00"},
         {"symbol": "MSFT", "instrument_type": "EQUITY", "currency": "USD", "quantity": "0"},
         {"symbol": "00700", "instrument_type": "EQUITY", "currency": "HKD", "quantity": "100"},
         {"symbol": "TSLA", "instrument_type": "OPTION", "currency": "USD", "quantity": "2"},
@@ -93,33 +86,38 @@ async def test_reads_only_the_dollars_and_the_us_stocks(
     assert await broker.get_account() == Account(
         cash=Decimal("485705.95"),
         buying_power=Decimal(484551),
-        positions={"AAPL": Decimal("1.5")},
+        positions={"AAPL": Decimal("1.5"), "BRK.B": Decimal(4)},
     )
     assert fake.requests[-1].url.params["account_id"] == "1090369621183459328"
 
 
-async def test_finds_prices_of_stocks_and_funds(fake: FakeWebull, broker: WebullBroker) -> None:
-    known: dict[str, dict[str, str | None]] = {
-        "US_STOCK": {"AAPL": "200.5", "NEW": None},
-        "US_ETF": {"SPY": "560"},
-    }
+async def test_finds_prices(fake: FakeWebull, broker: WebullBroker) -> None:
+    known = {"AAPL": "200.5000", "SPY": "560", "BRK B": "587.84", "NEW": None}
 
-    def answer(request: httpx2.Request) -> list[dict[str, str | None]]:
-        prices = known[request.url.params["category"]]
+    def answer(request: httpx2.Request) -> httpx2.Response:
         symbols = request.url.params["symbols"].split(",")
-        return [{"symbol": name, "price": prices[name]} for name in symbols if name in prices]
+        if unknown := [name for name in symbols if name not in known]:
+            return error(417, f"The symbols does not exist in the category. {unknown}.")
+        return httpx2.Response(
+            200, json=[{"symbol": name, "price": known[name]} for name in symbols]
+        )
 
     fake.answers["/market-data/stocks/snapshots/list"] = answer
-    prices = await broker.get_prices(["SPY", "AAPL"])
-    assert prices == {"AAPL": Decimal("200.5"), "SPY": Decimal(560)}
-    with pytest.raises(BrokerError, match="no price for ABC, NEW"):
-        await broker.get_prices(["SPY", "NEW", "ABC"])
+    assert await broker.get_prices(["SPY", "BRK.B", "AAPL"]) == {
+        "AAPL": Decimal("200.5"),
+        "BRK.B": Decimal("587.84"),
+        "SPY": Decimal(560),
+    }
+    with pytest.raises(BrokerError, match="no price for NEW"):
+        await broker.get_prices(["SPY", "NEW"])
+    with pytest.raises(BrokerError, match="does not exist in the category"):
+        await broker.get_prices(["SPY", "ABC"])
 
 
 async def test_sends_an_order(fake: FakeWebull, broker: WebullBroker) -> None:
     fake.answers["/trading/orders/place"] = {"client_order_id": "...", "order_id": "..."}
     # The database returns all 8 decimals
-    await broker.send_order(ORDER_ID, Order("AAPL", "buy", Decimal("20.50000000")))
+    await broker.send_order(ORDER_ID, Order("BRK.B", "buy", Decimal("20.50000000")))
     request = fake.requests[-1]
     assert request.headers["category"] == "US_EQUITY"
     assert json.loads(request.content) == {
@@ -128,7 +126,7 @@ async def test_sends_an_order(fake: FakeWebull, broker: WebullBroker) -> None:
             {
                 "client_order_id": "0198f3a27b1c7def8123456789abcdef",
                 "combo_type": "NORMAL",
-                "symbol": "AAPL",
+                "symbol": "BRK B",
                 "instrument_type": "EQUITY",
                 "market": "US",
                 "order_type": "MARKET",
@@ -191,10 +189,12 @@ async def test_finds_an_order(
 
 
 async def test_knows_when_there_is_no_order(fake: FakeWebull, broker: WebullBroker) -> None:
-    fake.answers["/trading/orders/get"] = error(417, "The order does not exist")
-    assert await broker.find_order(ORDER_ID) is None
     fake.answers["/trading/orders/get"] = {"orders": []}
     assert await broker.find_order(ORDER_ID) is None
+    # Any other answer says nothing about the order, so it stays open
+    fake.answers["/trading/orders/get"] = error(417, "Please try again later")
+    with pytest.raises(BrokerError, match="try again later"):
+        await broker.find_order(ORDER_ID)
 
 
 async def test_does_not_guess_what_a_new_status_means(
