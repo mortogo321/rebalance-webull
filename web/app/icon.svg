@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>Rebalance</title>
+  <rect width="32" height="32" rx="7" fill="#1e63c8" />
+  <path d="M7 24v-7h4v7zm7 0V12h4v12zm7 0V8h4v16z" fill="#fff" />
+</svg>

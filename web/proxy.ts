@@ -1,26 +1,38 @@
-/**
- * Next.js 16 renamed Middleware to Proxy. This file is the same convention as
- * the old middleware.ts and must live at the project root.
- */
-import type { NextRequest } from "next/server";
-import { updateSession } from "@/lib/supabase/proxy";
+import type { SetAllCookies } from "@supabase/ssr";
+import { type NextRequest, NextResponse } from "next/server";
+import { createSupabase } from "@/lib/supabase";
 
+export const config = { matcher: "/((?!_next/|icon.svg).*)" };
+
+/** Renews the session, which pages cannot do, and shows the login to everybody without one. */
 export async function proxy(request: NextRequest) {
-  return await updateSession(request);
-}
+  const cookies: Parameters<SetAllCookies>[0] = [];
+  const headers: Record<string, string> = {};
+  const supabase = createSupabase({
+    getAll: () => request.cookies.getAll(),
+    setAll(newCookies, newHeaders) {
+      // The page has to see the new session too
+      for (const { name, value } of newCookies) {
+        request.cookies.set(name, value);
+      }
+      cookies.push(...newCookies);
+      Object.assign(headers, newHeaders);
+    },
+  });
+  const { data } = await supabase.auth.getClaims();
 
-export const config = {
-  // Skip everything under `_next`, not just static and image.
-  //
-  // `_next/hmr` is a WebSocket upgrade. Matching it means this proxy answers
-  // the upgrade with an ordinary HTTP response, the handshake fails with
-  // ERR_INVALID_HTTP_RESPONSE, and under Turbopack the client chunks that
-  // arrive over that channel never execute — so the page renders from the
-  // server, never hydrates, and every client component sits at its initial
-  // state forever. The Portfolio panel spinning on "Loading…" was this.
-  //
-  // Nothing under `_next` needs an auth check: RSC requests for app routes are
-  // made against the route's own path with `?_rsc=`, so they still match below
-  // and are still protected.
-  matcher: ["/((?!_next/|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)"],
-};
+  const isLogin = ["/login", "/signup"].includes(request.nextUrl.pathname);
+  const isLoggedIn = data !== null;
+  // A POST is an action. Actions check the login themselves.
+  const response =
+    isLogin === isLoggedIn && request.method !== "POST"
+      ? NextResponse.redirect(new URL(isLogin ? "/" : "/login", request.url))
+      : NextResponse.next({ request });
+  for (const { name, value, options } of cookies) {
+    response.cookies.set(name, value, options);
+  }
+  for (const [name, value] of Object.entries(headers)) {
+    response.headers.set(name, value);
+  }
+  return response;
+}
