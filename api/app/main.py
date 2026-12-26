@@ -162,7 +162,7 @@ async def edit_bot(bot_id: UUID, bot: BotInput, user_id: UserId) -> None:
 
 @app.delete("/bots/{bot_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_bot(bot_id: UUID, user_id: UserId) -> None:
-    """Delete the bot and its history. The stocks stay in the account."""
+    """Delete the bot and its runs. The stocks stay in the account, and the log stays too."""
     async with lock_account(user_id) as connection:
         await get_quiet_bot(connection, user_id, bot_id)
         await connection.execute(t"DELETE FROM bots WHERE id = {bot_id}")

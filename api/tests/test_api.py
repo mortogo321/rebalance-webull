@@ -144,6 +144,12 @@ async def test_a_bot_from_start_to_end(client: httpx2.AsyncClient, user_id: UUID
     await expect(await client.delete(bot), 404, "There is no such bot")
     # The stocks are still there
     assert len((await client.get("/account")).json()["positions"]) == 1
+    # So is the log, with the name that the bot had at that time
+    async with pool.connection() as connection:
+        cursor = await connection.execute(t"""
+            SELECT DISTINCT bot_name FROM transactions WHERE user_id = {user_id} ORDER BY bot_name
+        """)
+        assert [row["bot_name"] for row in await cursor.fetchall()] == ["My bot", "New name"]
 
 
 @pytest.mark.parametrize(

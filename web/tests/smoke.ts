@@ -117,19 +117,27 @@ while (!browser.html.includes("succeeded")) {
 }
 match(browser.html, /Buy.*AAPL/s);
 
+await browser.open("/transactions");
+match(browser.html, /Buy.*AAPL.*Smoke test.*Paper money/s);
+
 // Others must not even find out that this bot exists
 const other = new Browser();
 await other.signUp();
+await other.open("/transactions");
+match(other.html, /Your bots have not traded yet/);
 for (const path of [bot, `${bot}/edit`, "/bots/abc", "/nothing"]) {
   await other.open(path);
   equal(other.status, 404, `${path} answers ${other.status} for another user`);
 }
 
+await browser.open(bot);
 await browser.send("Pause", { action: "pause" });
 await browser.send("Delete");
 equal(browser.path, "/");
 await browser.open(bot);
 equal(browser.status, 404);
+await browser.open("/transactions");
+match(browser.html, /Smoke test/, "The transactions are gone, together with the bot");
 
 await browser.open("/connection");
 match(browser.html, /paper money/);
@@ -140,4 +148,4 @@ match(browser.html, /Invalid login credentials/);
 await browser.send("Log in", user);
 equal(browser.path, "/");
 
-console.log("Everything works: login, bots, the first run and logout.");
+console.log("Everything works: login, bots, the first run, the transactions and logout.");

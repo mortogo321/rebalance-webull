@@ -62,7 +62,7 @@ export default async function Page({ params }: PageProps<"/bots/[id]">) {
             </ButtonLink>
             <Form
               action={deleteBot.bind(null, bot.id)}
-              question="Delete this bot and its history? The stocks stay in the account."
+              question="Delete this bot and its runs? The stocks stay in the account, and the orders stay under Transactions."
               className="flex flex-wrap items-center gap-2"
             >
               <Button variant="danger">Delete</Button>

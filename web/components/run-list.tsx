@@ -1,20 +1,16 @@
 import { Time } from "@/components/time";
 import { Badge, Table } from "@/components/ui";
 import type { Order, Run } from "@/lib/bots";
-import { money, shares } from "@/lib/format";
+import { filledShares, money } from "@/lib/format";
 
 function OrderRow({ order }: { order: Order }) {
-  const isPartial = order.filled_quantity !== order.quantity && order.status !== "open";
   return (
     <tr>
       <td className="font-medium">
         {order.side === "buy" ? "Buy" : "Sell"} {order.symbol}
         {order.error && <p className="text-xs font-normal text-negative">{order.error}</p>}
       </td>
-      <td className="text-right">
-        {isPartial && `${shares(order.filled_quantity)} of `}
-        {shares(order.quantity)}
-      </td>
+      <td className="whitespace-nowrap text-right">{filledShares(order)}</td>
       <td className="text-right">{order.price === null ? "–" : money(order.price)}</td>
       <td className="pr-0 text-right">
         <Badge status={order.status} />

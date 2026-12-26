@@ -32,8 +32,8 @@ flowchart LR
 
 - **One address:** the browser only talks to Next.js. It keeps the session in a cookie that scripts
   cannot read, and the server of the page shows it to the other services.
-- **Reads:** PostgREST serves the bots, runs and orders from the database. Row level security in
-  PostgreSQL shows users only their own.
+- **Reads:** PostgREST serves the bots, runs and transactions from the database. Row level security
+  in PostgreSQL shows users only their own.
 - **Changes:** only the API can write. It takes the user from the token, never from the request. For
   the bot of another user, it says that there is no such bot.
 - **Trading:** the API checks the accounts of all running bots every 15 seconds. A lock in
@@ -89,6 +89,20 @@ The page shows why each run started, its orders, and why a stock got no order.
 - **A crash does no harm.** The API saves each order before it sends it. After a restart, it asks
   the broker what happened to the order, and does not send it again.
 
+## Transaction log
+
+The page "Transactions" lists all orders that are done, also those that failed, with the newest
+first. Each one has its time, bot, account and reason, how many shares were traded, the price, the
+amount, and what went wrong.
+
+- **It stays.** The log has its own copy of everything, so it does not change when you rename or
+  delete a bot. The database only lets the API add rows, and not change or delete them.
+- **It is complete.** The API finishes an order and adds it to the log in one database transaction,
+  so there is never one without the other. With paper money, the log adds up to exactly the cash and
+  the stocks in the account, and a test checks that.
+
+The API also writes a line about each of these orders to its output: `docker compose logs api`.
+
 ## Use a Webull test account
 
 1. Get an app key and an app secret for the test environment. The
@@ -120,7 +134,7 @@ All endpoints except the health check need the token of the login service, as
 | `DELETE /connection` | Deletes the Webull keys, and pauses all bots |
 | `POST /bots` | Creates a bot, which is paused, and returns its `id` |
 | `PUT /bots/{id}` | Changes a paused bot |
-| `DELETE /bots/{id}` | Deletes a paused bot and its history. The stocks stay in the account. |
+| `DELETE /bots/{id}` | Deletes a paused bot and its runs. The stocks stay in the account, and the orders stay in the transaction log. |
 | `POST /bots/{id}/start` | Lets the bot trade |
 | `POST /bots/{id}/pause` | Sends no more orders. The bot still waits for those that the broker already has. |
 | `POST /bots/{id}/rebalance` | Starts a run now |
@@ -155,7 +169,7 @@ repository.
 | `AUTH_DB_PASSWORD`, `REST_DB_PASSWORD`, `API_DB_PASSWORD` | | The database users of GoTrue, PostgREST and the API. `make up` also changes them in the database. |
 | `SITE_URL` | `http://localhost:3000` | Address of the page. With `https`, browsers send the session only over HTTPS. |
 | `CHECK_INTERVAL` | `15` | Seconds between two checks of the accounts. Webull allows only 10 requests of a kind in 30 seconds. |
-| `LOG_LEVEL` | `INFO` | How much the API writes to the log, for example `WARNING` |
+| `LOG_LEVEL` | `INFO` | How much the API writes to its output. With `WARNING`, there are only problems, and no orders. |
 | `POSTGRES_DB` | `rebalance` | Docker Compose creates this database when it first starts |
 | `POSTGRES_HOST`, `POSTGRES_PORT` | `localhost`, `5432` | Address of PostgreSQL. In Docker Compose, the default host is its own container, and the port is the one on your computer. On another server, the administrator must be `postgres`. |
 | `WEB_PORT`, `GATEWAY_PORT` | `3000`, `8001` | Ports on your computer for the page and for nginx |
@@ -189,24 +203,25 @@ make smoke    # checks a stack started with make up
 
 ```
 api/
-  app/main.py        Endpoints
-  app/scheduler.py   Checks all accounts, again and again
-  app/engine.py      Starts a run, sends its orders, and waits for them
-  app/planner.py     Finds the orders that an account needs
-  app/brokers/       Paper money and Webull
-  app/accounts.py    The account of a user, and its connection to Webull
-  app/bots.py        The bots in the database, and what users may change
-  app/auth.py        Checks the token of the user
-  app/keys.py        Encrypts the Webull keys
-  app/migrate.py     Creates the database users and the tables
-  migrations/        The tables, and who may read them
-gateway/nginx.conf   One address for GoTrue and PostgREST
+  app/main.py          Endpoints
+  app/scheduler.py     Checks all accounts, again and again
+  app/engine.py        Starts a run, sends its orders, and waits for them
+  app/planner.py       Finds the orders that an account needs
+  app/brokers/         Paper money and Webull
+  app/accounts.py      The account of a user, and its connection to Webull
+  app/bots.py          The bots in the database, and what users may change
+  app/transactions.py  The log of all orders that are done
+  app/auth.py          Checks the token of the user
+  app/keys.py          Encrypts the Webull keys
+  app/migrate.py       Creates the database users and the tables
+  migrations/          The tables, and who may read them
+gateway/nginx.conf     One address for GoTrue and PostgREST
 web/
-  app/               The pages, and what their forms do
-  components/        The parts of the pages
-  lib/               Calls the API and Supabase
-  proxy.ts           Renews the session, and shows the login
-  tests/smoke.ts     Uses the running site like a browser
+  app/                 The pages, and what their forms do
+  components/          The parts of the pages
+  lib/                 Calls the API and Supabase
+  proxy.ts             Renews the session, and shows the login
+  tests/smoke.ts       Uses the running site like a browser
 ```
 
 The tests of the API use a real PostgreSQL, with a database of their own. CI also builds the images,

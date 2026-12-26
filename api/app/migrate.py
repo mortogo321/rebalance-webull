@@ -77,6 +77,8 @@ def migrate(settings: MigrationSettings) -> list[str]:
                 connection.execute(file.read_bytes())
                 connection.execute("INSERT INTO private.migrations VALUES (%s)", (file.name,))
             new_files.append(file.name)
+        # A running PostgREST does not know new tables before it hears this
+        connection.execute("NOTIFY pgrst, 'reload schema'")
     return new_files
 
 

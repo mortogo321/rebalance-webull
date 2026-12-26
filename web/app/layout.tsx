@@ -24,9 +24,12 @@ export default async function Layout({ children }: LayoutProps<"/">) {
             </Link>
             {data && (
               <>
-                <nav className="flex gap-4">
+                <nav className="order-last flex w-full gap-4 sm:order-none sm:w-auto">
                   <Link href="/" prefetch={false} className="text-muted hover:text-ink">
                     Bots
+                  </Link>
+                  <Link href="/transactions" prefetch={false} className="text-muted hover:text-ink">
+                    Transactions
                   </Link>
                   <Link href="/connection" prefetch={false} className="text-muted hover:text-ink">
                     Webull

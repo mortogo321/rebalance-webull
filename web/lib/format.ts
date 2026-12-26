@@ -1,3 +1,5 @@
+import type { Order } from "@/lib/bots";
+
 const DOLLARS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const SHARES = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 });
 
@@ -9,6 +11,12 @@ export function money(value: number | string): string {
 
 export function shares(value: number | string): string {
   return SHARES.format(Number(value));
+}
+
+/** Return "3 of 5" if the broker did not get all shares of an order. */
+export function filledShares(order: Pick<Order, "status" | "quantity" | "filled_quantity">) {
+  const isPartial = order.status !== "open" && order.filled_quantity !== order.quantity;
+  return `${isPartial ? `${shares(order.filled_quantity)} of ` : ""}${shares(order.quantity)}`;
 }
 
 export function percent(bps: number): string {
